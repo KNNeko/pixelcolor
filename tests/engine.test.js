@@ -11,6 +11,7 @@ import {
   removeSpecks,
   finalizePalette,
   generate,
+  prepareImage,
   suggestColorCount,
   MODES,
   normalizeParams,
@@ -767,4 +768,51 @@ test("art mode: a light clean-up keeps the shading of a noisy gradient, it only 
   // the default level: far fewer lone cells, but the mixing is still there (flat bands would have none at all)
   const cleaned = await generate(src, { ...params, clean: 3 }, NO_ADJUST);
   assert.ok(lone(cleaned) < lone(raw) / 3 && lone(cleaned) > 0, `${lone(raw)} -> ${lone(cleaned)}`);
+});
+
+test("art mode: light lines packed close together on a darker area stay light lines, the gaps are no dark lines", () => {
+  // four light lines with 2-sample gaps (motion lines fanning out, a bundle of light strands): the gaps used to
+  // read as dark lines and the light lines vanished into a smear
+  const k = 4;
+  const W = 40;
+  const H = 30;
+  const src = image(W * k, H * k, (x, y) => {
+    const onLine = y >= 40 && y < 80 && [0, 3, 6, 9].some((o) => x === 60 + o + ((y - 40) >> 3));
+    return onLine ? [235, 230, 222] : [110, 88, 76];
+  });
+  const p = normalizeParams({ width: W, height: H, style: "art", clean: 0, blend: 0, colors: 8 });
+  const { ink } = prepareImage(src, p, NO_ADJUST);
+  let light = 0;
+  let dark = 0;
+  for (let y = 10; y < 20; y++)
+    for (let x = 14; x < 22; x++) {
+      if (ink[y * W + x] === 2) light++;
+      if (ink[y * W + x] === 1) dark++;
+    }
+  assert.ok(light >= 6, `${light} light-line cells`);
+  assert.equal(dark, 0);
+});
+
+test("art mode: transition blending spans the wide bands of a slow gradient", async () => {
+  // bands about 20 cells wide: the mixed strip used to stop two cells from each border at any setting
+  const W = 120;
+  const H = 20;
+  const ramp = image(W * 2, H * 2, (x) => {
+    const v = 70 + (x / (W * 2)) * 80;
+    return [v + 20, v, v - 15];
+  });
+  const mixed = async (blend) => {
+    const r = await generate(ramp, { width: W, height: H, style: "art", clean: 0, blend, colors: 6 }, NO_ADJUST);
+    let n = 0;
+    for (let x = 0; x < W; x++) {
+      const seen = new Set();
+      for (let y = 0; y < H; y++) seen.add(r.idx[y * W + x]);
+      if (seen.size > 1) n++;
+    }
+    return n;
+  };
+  const one = await mixed(1);
+  const two = await mixed(2);
+  assert.ok(one >= 30, `${one} mixed columns at 1`);
+  assert.ok(two > one, `${two} mixed columns at 2`);
 });

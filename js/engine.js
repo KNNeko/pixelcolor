@@ -611,6 +611,44 @@ function findThinLines(rgba, w, h, r) {
         strength[i] = d;
       }
     }
+  // Light lines packed close together (motion lines fanning out, a bundle of light strands) on a darker area:
+  // the closing above fills the dark gaps between them, so they never show as light lines, while the gaps
+  // read as dark lines; the lines turned into a smear. Which of the two is the feature shows against the
+  // plain area around the pattern: the gaps have its color, the lines do not. So a light stripe that stands
+  // out from that area (by most of its contrast) is a light line, and a dark sample beside it that hardly
+  // differs from that area is a gap. (Dark lines with light gaps, like eyelashes, are the other way round:
+  // their gaps have the area's color, and nothing changes there.)
+  const plain = plainLuma(Y, pw, w, h, r, raw, type, strength);
+  const lit = [];
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (raw[i] !== 2 || type[i] === 2) continue;
+      const a = plain(x, y);
+      if (a < 0) continue;
+      const d = Y[(y + r) * pw + x + r] - a;
+      if (d >= lineThreshold[a | 0] && d >= LIT_SHARE * rawStrength[i]) lit.push(i);
+    }
+  if (lit.length) {
+    const near = new Uint8Array(N);
+    for (const i of lit) {
+      const x = i % w;
+      const y = (i - x) / w;
+      for (let yy = Math.max(0, y - 2); yy <= Math.min(h - 1, y + 2); yy++)
+        for (let xx = Math.max(0, x - 2); xx <= Math.min(w - 1, x + 2); xx++) near[yy * w + xx] = 1;
+    }
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (type[i] !== 1 || !near[i]) continue;
+        const a = plain(x, y);
+        if (a >= 0 && a - Y[(y + r) * pw + x + r] < GAP_SHARE * strength[i]) type[i] = strength[i] = 0;
+      }
+    for (const i of lit) {
+      type[i] = 2;
+      strength[i] = rawStrength[i];
+    }
+  }
   // JPEG rings: a light line gets a faint dark shadow line beside it (and a dark one a light one). Of a dark
   // and a light line sample lying within two samples of each other, only the stronger is a line.
   const drop = [];
@@ -632,6 +670,60 @@ function findThinLines(rgba, w, h, r) {
     }
   for (const i of drop) type[i] = strength[i] = 0;
   return { type, strength, raw };
+}
+
+/** A light stripe counts as a light line against the plain area around it if it stands out from it by this share. */
+const LIT_SHARE = 0.6;
+/** ...and a dark sample next to such a line is a gap if it differs from that area by less than this share. */
+const GAP_SHARE = 0.5;
+
+/**
+ * The mean luma of the plain samples (no line or stripe of either kind: raw, type and strength all 0) around
+ * each sample of the padded luma Y (row length pw, padding r): blocks of r x r samples, averaged over 9 x 9
+ * blocks (about 3.5 cells). Returns (x, y) => mean, or -1 where hardly any plain sample is near.
+ */
+function plainLuma(Y, pw, w, h, r, raw, type, strength) {
+  const B = Math.max(1, r);
+  const bw = Math.ceil(w / B);
+  const bh = Math.ceil(h / B);
+  const bs = new Float64Array(bw * bh);
+  const bc = new Float64Array(bw * bh);
+  for (let y = 0; y < h; y++) {
+    const row = ((y / B) | 0) * bw;
+    for (let x = 0, i = y * w; x < w; x++, i++) {
+      if (raw[i] || type[i] || strength[i]) continue;
+      const b = row + ((x / B) | 0);
+      bs[b] += Y[(y + r) * pw + x + r];
+      bc[b]++;
+    }
+  }
+  // summed-area tables over the blocks
+  const sw = bw + 1;
+  const S = new Float64Array(sw * (bh + 1));
+  const C = new Float64Array(sw * (bh + 1));
+  for (let by = 0; by < bh; by++) {
+    let rs = 0;
+    let rc = 0;
+    for (let bx = 0; bx < bw; bx++) {
+      rs += bs[by * bw + bx];
+      rc += bc[by * bw + bx];
+      S[(by + 1) * sw + bx + 1] = S[by * sw + bx + 1] + rs;
+      C[(by + 1) * sw + bx + 1] = C[by * sw + bx + 1] + rc;
+    }
+  }
+  const R = 4;
+  const mean = new Float32Array(bw * bh);
+  for (let by = 0; by < bh; by++)
+    for (let bx = 0; bx < bw; bx++) {
+      const x0 = Math.max(0, bx - R);
+      const x1 = Math.min(bw, bx + R + 1);
+      const y0 = Math.max(0, by - R);
+      const y1 = Math.min(bh, by + R + 1);
+      const c = C[y1 * sw + x1] - C[y0 * sw + x1] - C[y1 * sw + x0] + C[y0 * sw + x0];
+      const s = S[y1 * sw + x1] - S[y0 * sw + x1] - S[y1 * sw + x0] + S[y0 * sw + x0];
+      mean[by * bw + bx] = c >= B * B ? s / c : -1;
+    }
+  return (x, y) => mean[((y / B) | 0) * bw + ((x / B) | 0)];
 }
 
 /**
@@ -2262,7 +2354,11 @@ export function ditherRamps(idx, rgba, W, H, pal, K, width, lines = null) {
  * Each cell takes the second color where its own color lies past the pattern's threshold on the way between
  * the two: the thresholds come from a 4x4 Bayer matrix squeezed into 0.5 +- width, so only cells close to
  * halfway mix and the strip stays narrow ("weak") at the lowest setting.
+ * The next band is looked for around the cell and along 8 rays across the soft area (TRANSITION_RAY): in a
+ * slow gradient the bands are wide, and a strip limited to two cells from the border left them standing as
+ * flat stripes with a thin seam; now the strip is as wide as the cells' own colors say.
  */
+const TRANSITION_RAY = 12;
 const TRANSITION_REACH = 12;
 const TRANSITION_SOFT = 60; // |dR| + |dG| + |dB| between the cells of the 3 x 3 block around a cell
 /** Half-width of the mixed strip (in parts of the way from one color to the next) per setting 0..3. */
@@ -2282,7 +2378,6 @@ export function ditherTransitions(idx, rgba, W, H, pal, K, strength, lines = nul
   const width = TRANSITION_WIDTH[strength] || 0;
   if (!width) return;
   const palLab = paletteToLab(pal, K);
-  const lab = new Float32Array(3);
   const before = new Uint16Array(idx);
   const reach2 = TRANSITION_REACH * TRANSITION_REACH;
   const stepWidth = new Map(); // lo * K + hi -> the strip's half-width for that pair
@@ -2296,11 +2391,12 @@ export function ditherTransitions(idx, rgba, W, H, pal, K, strength, lines = nul
     }
     return w;
   };
+  // soft around: no edge or detail in the 3 x 3 block
+  const soft = new Uint8Array(W * H);
   for (let y = 0; y < H; y++)
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
       if (lines && lines[i]) continue;
-      // soft around: no edge or detail in the 3 x 3 block
       let r0 = 255;
       let r1 = 0;
       let g0 = 255;
@@ -2317,34 +2413,102 @@ export function ditherTransitions(idx, rgba, W, H, pal, K, strength, lines = nul
           b0 = Math.min(b0, rgba[q + 2]);
           b1 = Math.max(b1, rgba[q + 2]);
         }
-      if (r1 - r0 + g1 - g0 + b1 - b0 > TRANSITION_SOFT) continue;
-      // the next band: the most similar other color within two cells
-      const a = before[i];
-      let b = -1;
-      let gap2 = reach2;
+      if (r1 - r0 + g1 - g0 + b1 - b0 <= TRANSITION_SOFT) soft[i] = 1;
+    }
+  const N = W * H;
+  const cellLab = new Float32Array(N * 3); // the cells' own colors, worked out when first needed
+  const hasLab = new Uint8Array(N);
+  // the next band of each soft cell: of the similar colors nearby, the one its own color leans to most
+  const bestB = new Int32Array(N).fill(-1);
+  const bestLean = new Float32Array(N);
+  const bestGap = new Float32Array(N);
+  const consider = (i, c) => {
+    const a = before[i];
+    const d0 = palLab[c * 3] - palLab[a * 3];
+    const d1 = palLab[c * 3 + 1] - palLab[a * 3 + 1];
+    const d2 = palLab[c * 3 + 2] - palLab[a * 3 + 2];
+    const d = d0 * d0 + d1 * d1 + d2 * d2;
+    if (d >= reach2 || !d) return;
+    if (!hasLab[i]) {
+      srgbToLab(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], cellLab, i * 3);
+      hasLab[i] = 1;
+    }
+    const t =
+      ((cellLab[i * 3] - palLab[a * 3]) * d0 +
+        (cellLab[i * 3 + 1] - palLab[a * 3 + 1]) * d1 +
+        (cellLab[i * 3 + 2] - palLab[a * 3 + 2]) * d2) /
+      d;
+    if (bestB[i] < 0 || t > bestLean[i]) {
+      bestB[i] = c;
+      bestLean[i] = t;
+      bestGap[i] = d;
+    }
+  };
+  // ...the other colors within two cells (each once)
+  const seen = new Int32Array(25);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (!soft[i]) continue;
+      let n = 0;
       for (let yy = Math.max(0, y - 2); yy <= Math.min(H - 1, y + 2); yy++)
         for (let xx = Math.max(0, x - 2); xx <= Math.min(W - 1, x + 2); xx++) {
           const j = yy * W + xx;
           const c = before[j];
-          if (c === a || (lines && lines[j])) continue;
-          const d0 = palLab[c * 3] - palLab[a * 3];
-          const d1 = palLab[c * 3 + 1] - palLab[a * 3 + 1];
-          const d2 = palLab[c * 3 + 2] - palLab[a * 3 + 2];
-          const d = d0 * d0 + d1 * d1 + d2 * d2;
-          if (d < gap2) {
-            gap2 = d;
-            b = c;
-          }
+          if (c === before[i] || (lines && lines[j])) continue;
+          let k = 0;
+          while (k < n && seen[k] !== c) k++;
+          if (k < n) continue;
+          seen[n++] = c;
+          consider(i, c);
         }
+    }
+  // ...and the first other color along each of 8 rays across the soft area (at most TRANSITION_RAY cells).
+  // A ray from a cell goes on as the ray from its neighbour while that has the same color, so each direction
+  // is one sweep: next[i] the first cell of another color, steps[i] how far it is
+  const next = new Int32Array(N);
+  const steps = new Uint8Array(N);
+  const RAYS = [1, 0, -1, 0, 0, 1, 0, -1, 1, 1, -1, -1, 1, -1, -1, 1];
+  for (let r = 0; r < 16; r += 2) {
+    const dx = RAYS[r];
+    const dy = RAYS[r + 1];
+    for (let n = 0; n < H; n++) {
+      const y = dy > 0 ? H - 1 - n : n;
+      for (let m = 0; m < W; m++) {
+        const x = dx > 0 ? W - 1 - m : m;
+        const i = y * W + x;
+        next[i] = -1;
+        if (!soft[i]) continue;
+        const xx = x + dx;
+        const yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+        const j = yy * W + xx;
+        if (!soft[j]) continue;
+        if (before[j] !== before[i]) {
+          next[i] = j;
+          steps[i] = 1;
+        } else if (next[j] >= 0 && steps[j] < TRANSITION_RAY) {
+          next[i] = next[j];
+          steps[i] = steps[j] + 1;
+        }
+      }
+    }
+    for (let i = 0; i < N; i++) if (next[i] >= 0) consider(i, before[next[i]]);
+  }
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const b = bestB[i];
       if (b < 0) continue;
       // where the cell's own color lies on the way from the lower-numbered color to the other (the same
       // way round on both sides of the border, so the two sides make one pattern)
+      const a = before[i];
       const lo = Math.min(a, b);
       const hi = Math.max(a, b);
-      srgbToLab(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], lab, 0);
       let t = 0;
-      for (let j = 0; j < 3; j++) t += (lab[j] - palLab[lo * 3 + j]) * (palLab[hi * 3 + j] - palLab[lo * 3 + j]);
-      t /= gap2;
+      for (let j = 0; j < 3; j++)
+        t += (cellLab[i * 3 + j] - palLab[lo * 3 + j]) * (palLab[hi * 3 + j] - palLab[lo * 3 + j]);
+      t /= bestGap[i];
       const threshold = 0.5 + ((BAYER4[(y & 3) * 4 + (x & 3)] + 0.5) / 16 - 0.5) * 2 * widthFor(lo, hi);
       idx[i] = t > threshold ? hi : lo;
     }
