@@ -462,14 +462,25 @@ test("marked cells get more of the palette; Auto colors never drops because of m
   );
   const marked = { ...src, mask: marks(W, H, inside) };
   const params = { width: W, height: H, colors: 16, style: "photo", clean: 3 };
-  const used = (r) => {
-    const set = new Set();
-    for (let y = 10; y < 18; y++) for (let x = 40; x < 48; x++) set.add(r.idx[y * W + x]);
-    return set.size;
+  // how far the detail's cells are from their own colors (its share of the palette; counting the colors it
+  // uses says less: without marks it may get two colors of the big gradient, both wrong)
+  const a = new Float32Array(3);
+  const b = new Float32Array(3);
+  const error = (r) => {
+    let sum = 0;
+    for (let y = 10; y < 18; y++)
+      for (let x = 40; x < 48; x++) {
+        const p = (y * W + x) * 4;
+        srgbToLab(src.data[p], src.data[p + 1], src.data[p + 2], a, 0);
+        const k = r.idx[y * W + x];
+        srgbToLab(r.pal[k * 3], r.pal[k * 3 + 1], r.pal[k * 3 + 2], b, 0);
+        sum += Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      }
+    return sum / 64;
   };
-  const plain = used(await generate(src, params, NO_ADJUST));
-  const focused = used(await generate(marked, params, NO_ADJUST));
-  assert.ok(focused > plain, `detail colors: ${plain} without marks, ${focused} with`);
+  const plain = error(await generate(src, params, NO_ADJUST));
+  const focused = error(await generate(marked, params, NO_ADJUST));
+  assert.ok(focused < plain * 0.6, `detail error: ${plain.toFixed(1)} without marks, ${focused.toFixed(1)} with`);
   const auto = await suggestColorCount(src, params, NO_ADJUST);
   const autoMarked = await suggestColorCount(marked, params, NO_ADJUST);
   assert.ok(autoMarked >= auto, `auto: ${auto} without marks, ${autoMarked} with`);
@@ -815,4 +826,25 @@ test("art mode: transition blending spans the wide bands of a slow gradient", as
   const two = await mixed(2);
   assert.ok(one >= 30, `${one} mixed columns at 1`);
   assert.ok(two > one, `${two} mixed columns at 2`);
+});
+
+test("the palette spends more of its colors on smooth shading than on a texture, where steps do not show", async () => {
+  // left a soft brown gradient, right a noisy texture of blues with as wide a range: counted alike, the two
+  // got half the colors each and the gradient fell into wide bands
+  const W = 80;
+  const H = 60;
+  const hash = (x, y) => ((x * 374761393 + y * 668265263) ^ (x * y * 2654435761)) >>> 0;
+  const src = image(W, H, (x, y) => {
+    if (x < 40) {
+      const t = x / 40;
+      return [90 + 90 * t, 70 + 75 * t, 60 + 60 * t];
+    }
+    const t = (hash(x, y) % 1000) / 1000;
+    return [40 + 60 * t, 80 + 70 * t, 140 + 90 * t];
+  });
+  const r = await generate(src, { width: W, height: H, colors: 12, style: "art", clean: 0, blend: 0 }, NO_ADJUST);
+  const gradient = new Set();
+  const texture = new Set();
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) (x < 40 ? gradient : texture).add(r.idx[y * W + x]);
+  assert.ok(gradient.size > texture.size, `${gradient.size} colors in the gradient, ${texture.size} in the texture`);
 });

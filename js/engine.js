@@ -630,12 +630,13 @@ function findThinLines(rgba, w, h, r) {
       if (d >= lineThreshold[a | 0] && d >= LIT_SHARE * rawStrength[i]) lit.push(i);
     }
   if (lit.length) {
+    // (a gap is narrower than the window, so all of it lies within r samples of the lines on its sides)
     const near = new Uint8Array(N);
     for (const i of lit) {
       const x = i % w;
       const y = (i - x) / w;
-      for (let yy = Math.max(0, y - 2); yy <= Math.min(h - 1, y + 2); yy++)
-        for (let xx = Math.max(0, x - 2); xx <= Math.min(w - 1, x + 2); xx++) near[yy * w + xx] = 1;
+      for (let yy = Math.max(0, y - r); yy <= Math.min(h - 1, y + r); yy++)
+        for (let xx = Math.max(0, x - r); xx <= Math.min(w - 1, x + r); xx++) near[yy * w + xx] = 1;
     }
     for (let y = 0; y < h; y++)
       for (let x = 0; x < w; x++) {
@@ -1782,8 +1783,11 @@ const FOCUS_MORE = 1.5;
  * With focus, the marked cells are added (all of them, or an even share of at most count / 2), each weighing
  * what the marked cells it stands for weigh extra, so that a small marked detail is not missed by the spacing.
  * sample.share: that weight per sample cell (1 for the evenly spaced ones), or null.
+ * rowLength (the cells' row length, W): cells inside smooth shading weigh SMOOTH_WEIGHT times more (see there;
+ * only for the real palette: "Auto colors" judges its counts on unweighted fits, so the counts stay as they were
+ * and the weighting only spends them better).
  */
-export function paletteSample(rgba, pixelCount, count, lightWeight = L_WEIGHT, focus = null) {
+export function paletteSample(rgba, pixelCount, count, lightWeight = L_WEIGHT, focus = null, rowLength = 0) {
   let cells = evenCells(pixelCount, count);
   let share = null;
   if (focus) [cells, share] = withFocusCells(cells, pixelCount, focus);
@@ -1798,8 +1802,45 @@ export function paletteSample(rgba, pixelCount, count, lightWeight = L_WEIGHT, f
   }
   sample.weight = new Float32Array(n);
   for (let i = 0; i < n; i++) sample.weight[i] = Math.pow(bins[keys[i]], -RARE_BOOST) * (share ? share[i] : 1);
+  // (the added marked cells weigh it in any case: what marking adds stays as much more than the rest)
+  if (rowLength)
+    for (let i = 0; i < n; i++)
+      if (i >= count || smoothAround(rgba, rowLength, pixelCount, cells[i])) sample.weight[i] *= SMOOTH_WEIGHT;
   sample.share = share;
   return sample;
+}
+
+/**
+ * In the palette search, cells inside smooth shading (the 3 x 3 block around them within SMOOTH_SPREAD,
+ * |dR| + |dG| + |dB|) weigh this many times more. A step between two shades shows on a smooth wall or sky as a
+ * band, while in hair, cloth folds or any texture the same step is lost in the texture; counted alike, a large
+ * soft gradient got only a few widely spaced shades and fell into bands (with the transition dithering off).
+ */
+const SMOOTH_WEIGHT = 4;
+const SMOOTH_SPREAD = 45;
+
+/** True if the 3 x 3 block around cell c of a W-wide cell image (n cells) is smooth (see SMOOTH_WEIGHT). */
+function smoothAround(rgba, W, n, c) {
+  const H = n / W;
+  const x = c % W;
+  const y = (c - x) / W;
+  let r0 = 255;
+  let r1 = 0;
+  let g0 = 255;
+  let g1 = 0;
+  let b0 = 255;
+  let b1 = 0;
+  for (let yy = Math.max(0, y - 1); yy <= Math.min(H - 1, y + 1); yy++)
+    for (let xx = Math.max(0, x - 1); xx <= Math.min(W - 1, x + 1); xx++) {
+      const q = (yy * W + xx) * 4;
+      r0 = Math.min(r0, rgba[q]);
+      r1 = Math.max(r1, rgba[q]);
+      g0 = Math.min(g0, rgba[q + 1]);
+      g1 = Math.max(g1, rgba[q + 1]);
+      b0 = Math.min(b0, rgba[q + 2]);
+      b1 = Math.max(b1, rgba[q + 2]);
+    }
+  return r1 - r0 + g1 - g0 + b1 - b0 <= SMOOTH_SPREAD;
 }
 
 /** The evenly spaced cells plus the marked ones (see paletteSample): [cells, share]. */
@@ -1951,8 +1992,9 @@ export async function kmeansFit(sample, K, iterations, hooks = noHooks, seed = 7
   return { palette, error: error / S };
 }
 
-export async function kmeansPalette(rgba, pixelCount, K, hooks, focus = null) {
-  const sample = paletteSample(rgba, pixelCount, Math.min(pixelCount, K > 300 ? 16000 : 30000), L_WEIGHT, focus);
+export async function kmeansPalette(rgba, pixelCount, K, hooks, focus = null, rowLength = 0) {
+  const count = Math.min(pixelCount, K > 300 ? 16000 : 30000);
+  const sample = paletteSample(rgba, pixelCount, count, L_WEIGHT, focus, rowLength);
   const fit = await kmeansFit(sample, K, 8, hooks);
   return fit && fit.palette;
 }
@@ -2669,7 +2711,7 @@ export async function generate(source, params, userAdjust, hooks = noHooks) {
   const rgba = preparedImage(source, p, userAdjust); // read only: kept for the next job
   const lines = rgba.lines; // art mode: thin-line cells, left alone by the clean-up
   const K = Math.max(1, Math.min(p.colors, W * H));
-  const pal = await kmeansPalette(rgba, W * H, K, hooks, rgba.focus);
+  const pal = await kmeansPalette(rgba, W * H, K, hooks, rgba.focus, W);
   if (!pal) return null;
   const gray = isGrayPicture(rgba, W * H);
   if (gray) grayPalette(pal, K);
