@@ -575,10 +575,10 @@ header b {
 #crop-canvas {
   touch-action: none;
 }
-/* the loupe over the painting finger (see drawLoupe) */
-#wiz-stage #edit-loupe {
-  left: auto;
-  top: auto;
+/* the loupe over the painting finger (see drawLoupe): over the whole screen, not only over the picture */
+#edit-loupe {
+  position: fixed;
+  z-index: 30;
   width: 128px;
   height: 128px;
   border-radius: 50%;
@@ -587,7 +587,7 @@ header b {
   background: #222;
   pointer-events: none;
 }
-#wiz-stage #edit-loupe[hidden] {
+#edit-loupe[hidden] {
   display: none;
 }
 #preview-canvas {

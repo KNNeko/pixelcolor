@@ -1970,6 +1970,7 @@ const LOUPE_TOOLS = new Set([...RING_TOOLS, "pick"]);
 const LOUPE_SIZE = 128; // CSS px, as in style.css
 const LOUPE_ZOOM = 2.5;
 const LOUPE_GAP = 56; // CSS px between the finger and the loupe
+const LOUPE_NEAR = 12; // ... and the least, near the top edge of the screen
 const loupe = $("#edit-loupe");
 let brushAt = null; // [x, y] screen point of the finger painting with a ring or loupe tool, or null
 
@@ -2017,13 +2018,21 @@ function drawLoupe() {
     c.strokeStyle = "#000";
     c.stroke();
   }
-  // above the finger; below it where there is no room above
-  const W = cropCanvas.clientWidth;
-  const H = cropCanvas.clientHeight;
-  let top = y - LOUPE_GAP - LOUPE_SIZE;
-  if (top < 4) top = y + LOUPE_GAP;
-  loupe.style.left = Math.max(4, Math.min(W - LOUPE_SIZE - 4, x - LOUPE_SIZE / 2)) + "px";
-  loupe.style.top = Math.max(4, Math.min(H - LOUPE_SIZE - 4, top)) + "px";
+  // always above the finger, anywhere on the screen (over the header too, not only over the picture). Near the
+  // top edge of the screen it stops there and the finger comes closer; once it would cover the finger (the
+  // finger at the very top), it slides aside just as far as needed, towards the middle of the screen
+  const r = cropCanvas.getBoundingClientRect();
+  const fx = r.left + x;
+  const fy = r.top + y;
+  const R = LOUPE_SIZE / 2;
+  const M = 4;
+  const cy = Math.max(M + R, fy - LOUPE_GAP - R);
+  const reach = R + LOUPE_NEAR;
+  const dy = fy - cy;
+  const aside = Math.abs(dy) < reach ? Math.sqrt(reach * reach - dy * dy) : 0;
+  const cx = fx + (fx > innerWidth / 2 ? -aside : aside);
+  loupe.style.left = Math.max(M, Math.min(innerWidth - LOUPE_SIZE - M, cx - R)) + "px";
+  loupe.style.top = cy - R + "px";
 }
 
 const editPointers = new Map();
